@@ -71,9 +71,13 @@ class Program
             };
 
             clients.Add(session);
-
+            
             Console.WriteLine($"[SERVER] User Registered : {nickname}");
             writer.WriteLine($"[OK] Nickname registered : {nickname}");
+            SendStatusToAll(clients);
+            SendUsersToAll(clients);
+            SendWelcomeNotice(session);
+
             SendStatus(session, clients);
 
             string joinMessage =
@@ -113,19 +117,31 @@ class Program
 
                 Console.WriteLine(formattedMessage);
 
+                if (message == "/quit")
+                {
+                    session.Writer.WriteLine("[system::BOT] 연결을 종료합니다.");
+                    break;
+                }
+
                 BroadcastRoom(clients, session.CurrentRoom, formattedMessage);
+
+
             }
         }
         finally
         {
             clients.Remove(session);
-            session.Client.Close();
+            SendStatusToAll(clients);
+            SendUsersToAll(clients);
+            session.Client.Close();            
 
             string leaveMessage =
                 $"[system::BOT::{DateTime.Now:HH:mm:ss}] {session.Nickname}님이 퇴장했습니다.";
 
             Console.WriteLine(leaveMessage);
             Broadcast(clients, leaveMessage);
+            SendStatusToAll(clients);
+            SendUsersToAll(clients);
         }
     }
 
@@ -198,13 +214,18 @@ class Program
             string cmd = parts[0].ToLower();
             string arg = parts.Length > 1 ? parts[1].Trim() : "";
 
-            if (cmd == "/help")
+            if (cmd == "/?")
             {
-                session.Writer.WriteLine("[system::BOT] /help, /rooms, /create 방이름, /join 방이름");
+                session.Writer.WriteLine("[system::BOT] /?, /users, /rooms, /create 방이름, /join 방이름");
             }
             else if (cmd == "/rooms")
             {
                 session.Writer.WriteLine("[system::BOT] Rooms: " + string.Join(", ", rooms));
+            }
+            else if (cmd == "/users")
+            {
+                string usersText = string.Join(", ", clients.Select(x => x.Nickname));
+                session.Writer.WriteLine("[system::BOT] Users: " + usersText);
             }
             else if (cmd == "/create")
             {
@@ -233,6 +254,9 @@ class Program
 
                 string oldRoom = session.CurrentRoom;
                 session.CurrentRoom = arg;
+                
+                SendStatusToAll(clients);
+                SendUsersToAll(clients);
 
                 session.Writer.WriteLine($"[system::BOT] {arg} 방에 입장했습니다.");
 
@@ -248,7 +272,45 @@ class Program
                     $"[system::BOT::{DateTime.Now:HH:mm:ss}] {session.Nickname}님이 {arg} 방에 입장했습니다."
                 );
                 
+                
                 SendStatus(session, clients);
+            }
+            else if (cmd == "/w" || cmd == "/whisper")
+            {
+                string[] whisperParts = arg.Split(' ', 2);
+
+                    if (whisperParts.Length < 2)
+                    {
+                        session.Writer.WriteLine("[ERROR] 사용법: /w 닉네임 메시지");
+                        return;
+                    }
+
+                string targetNickname = whisperParts[0];
+                string whisperMessage = whisperParts[1];
+
+                ClientSession? target = clients.FirstOrDefault(
+                    x => x.Nickname.Equals(targetNickname, StringComparison.OrdinalIgnoreCase)
+                );
+
+                    if (target == null)
+                    {
+                        session.Writer.WriteLine($"[ERROR] 사용자를 찾을 수 없습니다: {targetNickname}");
+                        return;
+                    }
+
+                    if (target == session)
+                    {
+                        session.Writer.WriteLine("[ERROR] 자기 자신에게 귓속말할 수 없습니다.");
+                        return;
+                    }
+
+                target.Writer.WriteLine(
+                    $"[whisper::{session.Nickname}::{DateTime.Now:HH:mm:ss}] {whisperMessage}"
+                );
+
+                session.Writer.WriteLine(
+                    $"[whisper→{target.Nickname}::{DateTime.Now:HH:mm:ss}] {whisperMessage}"
+                );
             }
             else
             {
@@ -262,9 +324,34 @@ class Program
         int roomUsers = clients.Count(x => x.CurrentRoom == session.CurrentRoom);
 
         session.Writer.WriteLine(
-            $"[status::BOT::{DateTime.Now:HH:mm:ss}] total={totalUsers} room={session.CurrentRoom} users={roomUsers}"
+            $"[status::BOT] total=[{totalUsers}] room=[{session.CurrentRoom}] users=[{roomUsers}]"
         );
     }
+    
+    static void SendStatusToAll(List<ClientSession> clients)
+    {
+        foreach (ClientSession session in clients)
+        {
+            SendStatus(session, clients);
+        }
+    }
+    
+    static void SendUsersToAll(List<ClientSession> clients)
+    {
+        string usersText = "[users] " + string.Join(", ", clients.Select(x => x.Nickname));
+
+        foreach (ClientSession session in clients)
+        {
+            session.Writer.WriteLine(usersText);
+        }
+    }
+ 
+    static void SendWelcomeNotice(ClientSession session)
+    {
+        session.Writer.WriteLine("[system::BOT] ChatMuyaho에 접속했습니다.");
+        session.Writer.WriteLine("[system::BOT] ↑ 키로 마지막 메시지를 다시 불러올 수 있습니다.");
+        session.Writer.WriteLine("[system::BOT] 도움말 /? 참고.");
+    }   
 
 
 }

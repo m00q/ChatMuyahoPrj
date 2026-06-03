@@ -2,11 +2,26 @@
 using System.IO;
 using System.Net.Sockets;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
+using System.Collections.Generic;
+using System.Linq;
 
 class Program
 {
+    static readonly object consoleLock = new object();
+
     static string currentStatus = "[status] total=0 room=main users=0";
+    static string currentRoom = "main";
+
+    static readonly Queue<string> chatLog = new Queue<string>();
+    static readonly int maxLogLines = 8;
+
+    static StringBuilder inputBuffer = new StringBuilder();
+
+    static bool isRunning = true;
+    
+    static string lastSentMessage = "";
 
     static void Main()
     {
@@ -16,13 +31,6 @@ class Program
         string host = LoadConfigValue("HOST");
         int port = int.Parse(LoadConfigValue("PORT"));
         string nickname = LoadConfigValue("NICKNAME");
-        string currentRoom = "main";
-        StringBuilder inputBuffer = new StringBuilder();
-
-        Console.WriteLine("[CLIENT] Config Loaded");
-        Console.WriteLine($"[CLIENT] Host : {host}");
-        Console.WriteLine($"[CLIENT] Port : {port}");
-        Console.WriteLine($"[CLIENT] Nickname : {nickname}");
 
         try
         {
@@ -30,7 +38,6 @@ class Program
 
             Console.WriteLine("[CLIENT] Connecting...");
             client.Connect(host, port);
-            Console.WriteLine("[CLIENT] Connected to server.");
 
             NetworkStream stream = client.GetStream();
 
@@ -38,120 +45,198 @@ class Program
             StreamWriter writer = new StreamWriter(stream, Encoding.UTF8);
             writer.AutoFlush = true;
 
-            // 서버 환영 메시지 수신
-            Console.WriteLine($"[SERVER] {reader.ReadLine()}");
+            AddLog("[CLIENT] Connected to server.");
 
-            // 닉네임 전송
+            string? welcome = reader.ReadLine();
+            AddLog($"[SERVER] {welcome}");
+
             writer.WriteLine(nickname);
 
-            // 닉네임 등록 결과 수신
             string? response = reader.ReadLine();
-            Console.WriteLine($"[SERVER] {response}");
+            AddLog($"[SERVER] {response}");
 
             if (response != null && response.StartsWith("[ERROR]"))
             {
-                Console.WriteLine("[CLIENT] Connection rejected.");
+                Render();
+                Console.WriteLine();
                 Console.WriteLine("Press any key to exit...");
                 Console.ReadKey(true);
                 return;
             }
 
-            // 서버 메시지 계속 수신하는 Task
+            Render();
+
             Task.Run(() =>
             {
-                while (true)
+                while (isRunning)
+                {
+                    Render();
+                    Thread.Sleep(3000);
+                }
+            });
+
+            Task.Run(() =>
+            {
+                while (isRunning)
                 {
                     string? serverMessage = reader.ReadLine();
 
                     if (serverMessage == null)
                     {
-                        PrintServerMessage(
-                            currentRoom,
-                            "[CLIENT] Disconnected from server.",
-                            inputBuffer.ToString()
-                        );
+                        AddLog("[CLIENT] Disconnected from server.");
+                        isRunning = false;
+                        Render();
                         break;
                     }
 
-                    if (serverMessage.StartsWith("[status::BOT::"))
+                    if (serverMessage.StartsWith("[status"))
                     {
-                        lock (consoleLock)
-                        {
-                            currentStatus = serverMessage;
-
-                            Console.WriteLine();
-                            DrawStatusLine();
-                            DrawInputLine(currentRoom, inputBuffer.ToString());
-                        }
-
+                        currentStatus = serverMessage;
+                        UpdateCurrentRoomFromStatus(serverMessage);
+                        Render();
                         continue;
                     }
-
-                    PrintServerMessage(currentRoom, serverMessage, inputBuffer.ToString());
+                    if (serverMessage.StartsWith("[users]"))
+                    {
+                        continue;
+                    }
+                    AddLog(serverMessage);
+                    Render();
                 }
             });
 
-            // 사용자 입력 루프
-            while (true)
+            while (isRunning)
             {
-                lock (consoleLock)
+                ConsoleKeyInfo key = Console.ReadKey(true);
+
+                if (key.Key == ConsoleKey.Enter)
                 {
-                    DrawInputLine(currentRoom, inputBuffer.ToString());
+                    string message = inputBuffer.ToString();
+                    inputBuffer.Clear();
+
+                    Render();
+
+                    if (string.IsNullOrWhiteSpace(message))
+                    {
+                        continue;
+                    }
+
+                    lastSentMessage = message;
+                    writer.WriteLine(message);
                 }
-
-                while (true)
+                else if (key.Key == ConsoleKey.Backspace)
                 {
-                    ConsoleKeyInfo key = Console.ReadKey(true);
-
-                    if (key.Key == ConsoleKey.Enter)
+                    if (inputBuffer.Length > 0)
                     {
-                        string message = inputBuffer.ToString();
-                        inputBuffer.Clear();
-
-                        lock (consoleLock)
-                        {
-                            Console.WriteLine();
-                            DrawInputLine(currentRoom, inputBuffer.ToString());
-                        }
-
-                        if (string.IsNullOrWhiteSpace(message))
-                        {
-                            continue;
-                        }
-
-                        writer.WriteLine(message);
+                        inputBuffer.Remove(inputBuffer.Length - 1, 1);
                     }
-                    else if (key.Key == ConsoleKey.Backspace)
-                    {
-                        if (inputBuffer.Length > 0)
-                        {
-                            inputBuffer.Remove(inputBuffer.Length - 1, 1);
 
-                            lock (consoleLock)
-                            {
-                                Console.Write("\b \b");
-                            }
-                        }
-                    }
-                    else
-                    {
-                        inputBuffer.Append(key.KeyChar);
-
-                        lock (consoleLock)
-                        {
-                            Console.Write(key.KeyChar);
-                        }
-                    }
+                    Render();
+                }
+                else if (key.Key == ConsoleKey.UpArrow)
+                {
+                    inputBuffer.Clear();
+                    inputBuffer.Append(lastSentMessage);
+                    Render();
+                }
+                else if (!char.IsControl(key.KeyChar))
+                {
+                    inputBuffer.Append(key.KeyChar);
+                    Render();
                 }
             }
         }
         catch (Exception ex)
         {
+            isRunning = false;
+
+            Console.Clear();
             Console.WriteLine("[ERROR] Failed to connect.");
             Console.WriteLine(ex.Message);
             Console.WriteLine();
             Console.WriteLine("Press any key to exit...");
             Console.ReadKey(true);
+        }
+    }
+
+    static void AddLog(string message)
+    {
+        lock (consoleLock)
+        {
+            chatLog.Enqueue(message);
+
+            while (chatLog.Count > maxLogLines)
+            {
+                chatLog.Dequeue();
+            }
+        }
+    }
+
+static void Render()
+{
+    lock (consoleLock)
+    {
+        Console.Clear();
+
+        Console.ForegroundColor = ConsoleColor.Green;
+        Console.WriteLine(currentStatus);
+
+        Console.ForegroundColor = ConsoleColor.DarkGray;
+        Console.WriteLine("--------------------------------------------");
+
+        foreach (string line in chatLog)
+        {
+            if (line.StartsWith("[ERROR]"))
+            {
+                Console.ForegroundColor = ConsoleColor.Red;
+            }
+            else if (line.StartsWith("[system"))
+            {
+                Console.ForegroundColor = ConsoleColor.Yellow;
+            }
+            else if (line.StartsWith("[whisper"))
+            {
+                Console.ForegroundColor = ConsoleColor.Cyan;
+            }
+            else
+            {
+                Console.ForegroundColor = ConsoleColor.White;
+            }
+
+            Console.WriteLine(line);
+        }
+
+        Console.ForegroundColor = ConsoleColor.DarkGray;
+        Console.WriteLine("--------------------------------------------");
+
+        Console.ForegroundColor = ConsoleColor.White;
+        Console.Write($"[{currentRoom}] > {inputBuffer}");
+
+        Console.ResetColor();
+    }
+}
+
+    static void UpdateCurrentRoomFromStatus(string status)
+    {
+        string marker = "room=";
+        int start = status.IndexOf(marker);
+
+        if (start == -1)
+        {
+            return;
+        }
+
+        start += marker.Length;
+
+        int end = status.IndexOf(' ', start);
+
+        if (end == -1)
+        {
+            currentRoom = status.Substring(start);
+        }
+        else
+        {
+            currentRoom = status.Substring(start, end - start);
         }
     }
 
@@ -191,38 +276,7 @@ class Program
         Console.ReadKey(true);
         Environment.Exit(1);
         return "";
-    }
-
-    static readonly object consoleLock = new object();
-
-    static void DrawInputLine(string currentRoom, string inputBuffer)
-    {
-        Console.Write($"[{currentRoom}] > {inputBuffer}");
-    }
-   
-    static void DrawStatusLine()
-    {
-        Console.WriteLine("--------------------------------------------");
-        Console.WriteLine(currentStatus);
-        Console.WriteLine("--------------------------------------------");
-    }
-
-    static void PrintServerMessage(string currentRoom, string message, string inputBuffer)
-    {
-        lock (consoleLock)
-        {
-            int currentLine = Console.CursorTop;
-
-            Console.SetCursorPosition(0, currentLine);
-            Console.Write(new string(' ', Console.WindowWidth - 1));
-            Console.SetCursorPosition(0, currentLine);
-
-            Console.WriteLine(message);
-            DrawStatusLine();
-
-            DrawInputLine(currentRoom, inputBuffer);
-        }
-    }
-
+    }    
+    
 
 }
